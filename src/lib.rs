@@ -3,9 +3,9 @@
 //! Substrate adapters proving the Quilt polyformalism: real crates
 //! implementing [`quilt_core`] traits.
 //!
-//! Each adapter is an honest mapping. Where a substrate genuinely lacks
-//! an operation, the adapter documents it at the type level rather than
-//! silently no-op-ing.
+//! All three follow the [`quilt_core::Fabric`] contract: links are directed,
+//! and each adapter keeps its own list of them where the substrate has none
+//! that fits.
 //!
 //! ## Adapters
 //!
@@ -13,22 +13,14 @@
 //! - [`EdgeGraphFabric`] — wraps [`quilt_edge_arch::CellGraph`] (topology only)
 //! - [`PenroseFabric`] — wraps [`phi_lattice::penrose_patch_p3`] (aperiodic tiling)
 //!
-//! ## What the adapters prove
+//! ## Where the substrates differ
 //!
-//! An adapter that compiles is a proof the substrate satisfies the
-//! [`quilt_core::Fabric`] contract. The two adapters here expose real
-//! differences between substrates that prose documentation alone would
-//! gloss over:
+//! 1. **quilt-rust-vibe** links are undirected and it has no forgotten state.
+//!    The adapter keeps the direction and the forgotten set itself.
+//! 2. **quilt-edge-arch** has no edges and holds only a [`quilt_edge_arch::CellState`].
+//!    A forgotten cell reads as `Dead`. It holds at most 1024 cells.
+//! 3. **phi-lattice** gives a tiling; `tick` diffuses values over its edges.
 //!
-//! 1. **quilt-rust-vibe has no FORGET.** Dials are always live. The
-//!    adapter's `forget()` is a documented no-op. This tells us the
-//!    polyformalism spec needs a `Forgetful` sub-trait.
-//!
-//! 2. **quilt-edge-arch has no BIND-value.** `CellGraph::add_cell`
-//!    takes only a `CellId` — there is no payload. The adapter maps
-//!    BIND to cell creation and documents that VIEW returns `None`
-//!    for cells with no state beyond topology.
-
 //! ## Quick start
 //!
 //! ```
@@ -46,56 +38,58 @@
 //! ```
 
 use quilt_core::{Cell as CoreCell, Fabric as CoreFabric};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+/// Directed links, kept by the adapter.
+struct Links<I>(BTreeMap<I, BTreeSet<I>>);
+
+impl<I: Copy + Ord> Links<I> {
+    fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+    fn add(&mut self, a: I, b: I) {
+        self.0.entry(a).or_default().insert(b);
+    }
+    fn from(&self, a: I) -> Vec<I> {
+        self.0.get(&a).into_iter().flatten().copied().collect()
+    }
+    fn remove(&mut self, id: I) {
+        self.0.remove(&id);
+        for to in self.0.values_mut() {
+            to.remove(&id);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Adapter 1: VibeFabric — quilt-rust-vibe
 //
 // Value type: [i16; 16] (Q1.15 fixed-point dials)
 // Native ops: bind(id, dials), link(a, b), effect(id), view(id), tick()
-// Missing:    forget() — dials are always live in the dial fabric.
+// Missing:    forget() and directed links; the adapter keeps both.
 // ---------------------------------------------------------------------------
 
 /// A [`quilt_core::Fabric`] adapter over [`quilt_rust_vibe::Fabric`].
 ///
-/// # Impedance mismatch (documented)
-///
-/// `quilt_rust_vibe::Fabric::view` returns `Option<[i16; 16]>` **by value**
-/// (the dial array is `Copy`). The [`quilt_core::Fabric`] trait requires
-/// `Option<&[i16; 16]>` **by reference**. This adapter resolves the
-/// mismatch by maintaining a local `HashMap<u64, [i16; 16]>` mirror that
-/// is written on every `bind` and `effect`, and read on every `view`.
-/// The inner `quilt_rust_vibe::Fabric` is still used for `link` and
-/// `tick` (native neighbor-spread semantics).
-///
-/// This mirror is the honest cost of bridging a by-value substrate to
-/// a by-reference trait. A future quilt-core revision may add
-/// `view_owned()` to eliminate the need.
-///
-/// # Honest mapping
+/// `view` borrows the dials straight from the substrate, so native ticks and
+/// effects (through [`VibeFabric::inner_mut`]) are seen at once.
 ///
 /// | Quilt op | quilt-rust-vibe equivalent |
 /// |----------|---------------------------|
 /// | BIND     | `Fabric::bind(id, dials)` |
-/// | LINK     | `Fabric::link(a, b)`      |
-/// | EFFECT   | `Fabric::effect(id)` — saturating neighbor spread |
-/// | VIEW     | `Fabric::view(id)` → `[i16; 16]` |
-/// | TICK     | `Fabric::tick()`           |
-/// | FORGET   | **Not natively supported.** Documented no-op. |
+/// | LINK     | `Fabric::link(a, b)`, plus the direction kept here |
+/// | EFFECT   | the closure, on the cell's dials |
+/// | VIEW     | the cell's dials |
+/// | TICK     | `Fabric::tick()` |
+/// | FORGET   | dials zeroed, then `view` is `None` and `effect` does nothing |
 ///
-/// # Why FORGET is a no-op here
-///
-/// In the Q1.15 dial fabric, a cell's state is its 16 dials. There is
-/// no concept of an "unbound" cell — `Cell::new` always takes dials.
-/// The closest equivalent is setting all dials to zero, which is a
-/// valid VALUE (silence), not an absence of value.
-///
-/// This is a real finding for the polyformalism spec: FORGET requires
-/// a `None` state, which the dial substrate does not model.
+/// The substrate's own links are undirected, so its native `effect` spreads
+/// both ways. `neighbors` lists only links made through this adapter.
+/// A forgotten cell is still in the substrate and native ops still touch it.
 pub struct VibeFabric {
     inner: quilt_rust_vibe::Fabric,
-    /// Local mirror of dial values, written on bind/effect, read on view.
-    /// See the type-level docs for why this exists.
-    mirror: std::collections::HashMap<u64, [i16; 16]>,
+    links: Links<u64>,
+    forgotten: HashSet<u64>,
     next_id: u64,
 }
 
@@ -104,7 +98,8 @@ impl VibeFabric {
     pub fn new() -> Self {
         Self {
             inner: quilt_rust_vibe::Fabric::new(),
-            mirror: std::collections::HashMap::new(),
+            links: Links::new(),
+            forgotten: HashSet::new(),
             next_id: 0,
         }
     }
@@ -152,8 +147,7 @@ impl CoreCell for VibeCell {
     }
 
     fn forget(&mut self) {
-        // Documented no-op: the dial fabric has no "unbound" state.
-        // See VibeFabric docs for the full rationale.
+        self.dials = [0; 16];
     }
 }
 
@@ -162,26 +156,37 @@ impl CoreFabric for VibeFabric {
     type Id = u64;
 
     fn bind_with(&mut self, value: [i16; 16]) -> u64 {
+        // Skip ids taken through `inner_mut`.
+        while self.inner.cells.contains_key(&self.next_id) {
+            self.next_id = self.next_id.wrapping_add(1);
+        }
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.wrapping_add(1);
         self.inner.bind(id, value);
-        self.mirror.insert(id, value);
         id
     }
 
     fn link(&mut self, a: &u64, b: &u64) {
-        self.inner.link(*a, *b);
+        // The substrate would create missing cells, so check first.
+        if self.inner.cells.contains_key(a) && self.inner.cells.contains_key(b) {
+            self.inner.link(*a, *b);
+            self.links.add(*a, *b);
+        }
     }
 
     fn view(&self, id: &u64) -> Option<&[i16; 16]> {
-        self.mirror.get(id)
+        if self.forgotten.contains(id) {
+            return None;
+        }
+        self.inner.cells.get(id).map(|c| &c.dials)
     }
 
     fn effect(&mut self, id: &u64, f: &mut dyn FnMut(&mut [i16; 16])) {
-        if let Some(dials) = self.mirror.get_mut(id) {
-            f(dials);
-            // Re-bind in the inner fabric so native ops see the mutation.
-            self.inner.bind(*id, *dials);
+        if self.forgotten.contains(id) {
+            return;
+        }
+        if let Some(cell) = self.inner.cells.get_mut(id) {
+            f(&mut cell.dials);
         }
     }
 
@@ -189,69 +194,58 @@ impl CoreFabric for VibeFabric {
         self.inner.tick();
     }
 
-    fn forget(&mut self, _id: &u64) {
-        // No-op. See VibeCell::forget for the rationale.
+    fn forget(&mut self, id: &u64) {
+        if let Some(cell) = self.inner.cells.get_mut(id) {
+            cell.dials = [0; 16];
+            self.forgotten.insert(*id);
+        }
     }
 
     fn neighbors(&self, id: &u64) -> Vec<u64> {
-        self.inner
-            .view(*id)
-            .map(|_| {
-                // The vibe Fabric doesn't expose neighbors publicly.
-                // Return empty for now; this is a substrate gap.
-                Vec::new()
-            })
-            .unwrap_or_default()
+        self.links.from(*id)
     }
 
-    fn unlink_all(&mut self, _id: &u64) {
-        // The vibe Fabric has no unlink operation.
-        // This is a substrate gap, documented here.
+    fn unlink_all(&mut self, id: &u64) {
+        self.links.remove(*id);
+        for cell in self.inner.cells.values_mut() {
+            if cell.id == *id {
+                cell.neighbors.clear();
+            } else {
+                cell.neighbors.retain(|n| n != id);
+            }
+        }
     }
 
     fn cell_count(&self) -> usize {
-        self.mirror.len()
+        self.inner.cells.len()
     }
 }
 
 // ---------------------------------------------------------------------------
 // Adapter 2: EdgeGraphFabric — quilt-edge-arch
 //
-// Value type: () — no payload; cells are topology nodes only.
+// Value type: CellState — no other payload.
 // Native ops: add_cell(id), cell(id), cell_mut(id), tick_all(), len()
-// Missing:    BIND-value (no payload), LINK (no edges in CellGraph),
-//             EFFECT, VIEW-value, FORGET.
+// Missing:    edges (kept by the adapter) and a payload beyond the state.
 // ---------------------------------------------------------------------------
 
 /// A [`quilt_core::Fabric`] adapter over [`quilt_edge_arch::CellGraph`].
 ///
-/// # Honest mapping
-///
 /// | Quilt op | quilt-edge-arch equivalent |
 /// |----------|---------------------------|
-/// | BIND     | `CellGraph::add_cell(id)` — creates an empty cell |
-/// | LINK     | **Not supported.** CellGraph has no edge API. |
-/// | EFFECT   | **Not supported.** No payload to mutate. |
-/// | VIEW     | Returns `CellState` (Alive/Sleeping/Dead), not a value. |
+/// | BIND     | `CellGraph::add_cell(id)`, then the state is set |
+/// | LINK     | kept by the adapter (CellGraph has no edges) |
+/// | EFFECT   | the closure, on the cell's state |
+/// | VIEW     | the cell's `CellState` |
 /// | TICK     | `CellGraph::tick_all()` |
-/// | FORGET   | `CellState::Dead` is the closest analog. |
+/// | FORGET   | `CellState::Dead`; later effects do nothing |
 ///
-/// # What this adapter teaches us
-///
-/// quilt-edge-arch is a **topology substrate** — it models the shape
-/// of the cell graph, not the values flowing through it. Mapping it to
-/// the full `Fabric` trait reveals that `Fabric` conflates two concerns:
-///
-/// 1. **Topology** (which cells exist, how they connect)
-/// 2. **Payload** (what values cells hold, how they mutate)
-///
-/// A future revision of quilt-core should split these:
-/// `Topology` (BIND/LINK/TICK) and `Payload` (EFFECT/VIEW/FORGET).
-/// Substrates like edge-arch implement `Topology` only. Substrates like
-/// knowledge-vault implement `Payload` only. The full `Fabric` is the
-/// intersection.
+/// The graph holds at most `quilt_edge_arch` 's 1024 cells. Use
+/// [`EdgeGraphFabric::try_bind`] to learn that it is full.
 pub struct EdgeGraphFabric {
     inner: quilt_edge_arch::CellGraph,
+    links: Links<u32>,
+    forgotten: HashSet<u32>,
     next_id: u32,
 }
 
@@ -260,8 +254,19 @@ impl EdgeGraphFabric {
     pub fn new() -> Self {
         Self {
             inner: quilt_edge_arch::CellGraph::new(),
+            links: Links::new(),
+            forgotten: HashSet::new(),
             next_id: 0,
         }
+    }
+
+    /// BIND that reports a full graph as `None`.
+    pub fn try_bind(&mut self, value: EdgeCellValue) -> Option<u32> {
+        let id = quilt_edge_arch::CellId(self.next_id);
+        self.inner.add_cell(id).ok()?;
+        self.inner.cell_mut(id)?.state = value;
+        self.next_id += 1;
+        Some(id.0)
     }
 }
 
@@ -313,19 +318,15 @@ impl CoreFabric for EdgeGraphFabric {
     type Cell = EdgeCell;
     type Id = u32;
 
-    fn bind_with(&mut self, _value: EdgeCellValue) -> u32 {
-        let id = self.next_id;
-        self.next_id += 1;
-        // CellGraph::add_cell returns Result<(), &'static str>.
-        // We ignore the error because our next_id is monotonic — no
-        // duplicates are possible.
-        let _ = self.inner.add_cell(quilt_edge_arch::CellId(id));
-        id
+    /// Returns `u32::MAX`, which names no cell, when the graph is full.
+    fn bind_with(&mut self, value: EdgeCellValue) -> u32 {
+        self.try_bind(value).unwrap_or(u32::MAX)
     }
 
-    fn link(&mut self, _a: &u32, _b: &u32) {
-        // CellGraph has no edge API. Documented gap.
-        // See EdgeGraphFabric docs for the topology/payload split.
+    fn link(&mut self, a: &u32, b: &u32) {
+        if self.view(a).is_some() && self.view(b).is_some() {
+            self.links.add(*a, *b);
+        }
     }
 
     fn view(&self, id: &u32) -> Option<&EdgeCellValue> {
@@ -335,6 +336,9 @@ impl CoreFabric for EdgeGraphFabric {
     }
 
     fn effect(&mut self, id: &u32, f: &mut dyn FnMut(&mut EdgeCellValue)) {
+        if self.forgotten.contains(id) {
+            return;
+        }
         if let Some(cell) = self.inner.cell_mut(quilt_edge_arch::CellId(*id)) {
             f(&mut cell.state);
         }
@@ -347,16 +351,16 @@ impl CoreFabric for EdgeGraphFabric {
     fn forget(&mut self, id: &u32) {
         if let Some(cell) = self.inner.cell_mut(quilt_edge_arch::CellId(*id)) {
             cell.state = quilt_edge_arch::CellState::Dead;
+            self.forgotten.insert(*id);
         }
     }
 
-    fn neighbors(&self, _id: &u32) -> Vec<u32> {
-        // No edge API in CellGraph. Documented gap.
-        Vec::new()
+    fn neighbors(&self, id: &u32) -> Vec<u32> {
+        self.links.from(*id)
     }
 
-    fn unlink_all(&mut self, _id: &u32) {
-        // No edge API. Documented gap.
+    fn unlink_all(&mut self, id: &u32) {
+        self.links.remove(*id);
     }
 
     fn cell_count(&self) -> usize {
@@ -389,59 +393,40 @@ impl CoreFabric for EdgeGraphFabric {
 /// scalar field f64. Links are nearest-neighbor edges from
 /// [`phi_lattice::p3_edges`].
 ///
-/// # Honest mapping
-///
 /// | Quilt op | phi-lattice equivalent |
 /// |----------|----------------------|
-/// | BIND     | Insert vertex with initial field value |
-/// | LINK     | `p3_edges()` — nearest-neighbor in the tiling |
-/// | EFFECT   | Mutate the f64 field value |
-/// | VIEW     | Read the f64 field value |
-/// | TICK     | Graph Laplacian step: f += dt · ∇²f |
-/// | FORGET   | Remove the field value (vertex stays) |
+/// | BIND     | a new cell, outside the tiling, with no links |
+/// | LINK     | directed; the tiling's edges start out linked both ways |
+/// | EFFECT   | mutate the `f64` value |
+/// | VIEW     | read the `f64` value |
+/// | TICK     | one heat step: f += dt · ∇²f |
+/// | FORGET   | remove the value (the vertex and its links stay) |
 ///
-/// # Why TICK = Laplacian matters
+/// # The heat step
 ///
-/// On a periodic lattice, the graph Laplacian has plane-wave
-/// eigenvalues −4Σ sin²(kᵢ/2) and Fourier analysis applies. On the
-/// Penrose tiling, there is no translation invariance — the Laplacian
-/// spectrum is fractal (multifractal, per Sire & Mosseri 1989). The
-/// Quilt TICK operation, applied to this substrate, is literally
-/// a numerical PDE solver on a quasicrystal. This is the deepest
-/// substrate in the Quilt fleet.
+/// Heat flows along a link in either direction:
 ///
-/// # The Laplacian step
-///
-/// For vertex i with neighbors j ∈ N(i):
 /// ```text
-/// f_new[i] = f[i] + dt · Σ_{j∈N(i)} (f[j] − f[i])
+/// f_new[i] = f[i] + dt · Σ_{j∈N(i)} (f[j] − f[i]),   dt = 1 / (d_max + 1)
 /// ```
 ///
-/// With dt = 1/deg_max (the maximum degree in the patch), this is
-/// stable under the CFL condition. The default dt is computed from
-/// the actual patch degree distribution.
-///
-/// # Phason compatibility
-///
-/// Because the substrate is generated by the cut-and-project method,
-/// phason fields (see [`phi_lattice::phason_patch_p3`]) could modulate
-/// which vertices are accepted. This adapter uses the un-modulated
-/// window for now; a future `PenroseFabric::with_phason()` constructor
-/// would accept a displacement field.
+/// `d_max` is recomputed every tick, so each new value is a weighted mean of
+/// old ones and cannot leave their range, however many links are added.
+/// Forgotten and non-finite cells take no part and keep what they hold.
 pub struct PenroseFabric {
-    /// Vertex coordinates (Z⁵ lattice coords).
-    vertices: Vec<phi_lattice::Z5Coord>,
+    /// Z⁵ lattice coordinates; `None` for cells added by BIND.
+    vertices: Vec<Option<phi_lattice::Z5Coord>>,
     /// Field values, parallel to `vertices`.
     values: Vec<Option<f64>>,
-    /// Neighbor adjacency (from p3_edges).
-    adjacency: Vec<Vec<usize>>,
-    /// Laplacian time step.
-    dt: f64,
+    links: Links<usize>,
     /// Tick counter.
     tick_count: u64,
 }
 
 impl PenroseFabric {
+    /// Largest patch radius; the search covers (2·radius+1)⁵ points.
+    pub const MAX_RADIUS: i32 = 8;
+
     /// Create a Penrose fabric from a tiling patch.
     ///
     /// Generates the patch via cut-and-project, computes nearest-neighbor
@@ -449,28 +434,23 @@ impl PenroseFabric {
     ///
     /// # Arguments
     ///
-    /// * `radius` — patch radius in lattice units (typically 2–4;
-    ///   radius 3 gives ~100–200 vertices depending on window)
+    /// * `radius` — patch radius in lattice units (typically 2–4). Values
+    ///   above [`PenroseFabric::MAX_RADIUS`] are cut down to it.
     pub fn new(radius: i32) -> Self {
         let window = phi_lattice::LayeredWindow::penrose();
-        let patch = phi_lattice::penrose_patch_p3(&window, radius);
+        let patch = phi_lattice::penrose_patch_p3(&window, radius.min(Self::MAX_RADIUS));
         let (edges, _) = phi_lattice::p3_edges(&patch);
 
-        let n = patch.len();
-        let mut adjacency = vec![Vec::new(); n];
+        let mut links = Links::new();
         for &(i, j) in &edges {
-            adjacency[i].push(j);
-            adjacency[j].push(i);
+            links.add(i, j);
+            links.add(j, i);
         }
 
-        let max_deg = adjacency.iter().map(|v| v.len()).max().unwrap_or(1);
-        let dt = 1.0 / max_deg as f64;
-
         Self {
-            vertices: patch.iter().map(|&(z, _)| z).collect(),
-            values: vec![Some(0.0); n],
-            adjacency,
-            dt,
+            vertices: patch.iter().map(|&(z, _)| Some(z)).collect(),
+            values: vec![Some(0.0); patch.len()],
+            links,
             tick_count: 0,
         }
     }
@@ -482,12 +462,12 @@ impl PenroseFabric {
 
     /// The physical (parallel-space) position of vertex `id`.
     pub fn position(&self, id: &usize) -> Option<(f64, f64)> {
-        self.vertices.get(*id).map(|z| z.physical())
+        self.z5_coord(id).map(|z| z.physical())
     }
 
     /// The Z⁵ lattice coordinate of vertex `id`.
     pub fn z5_coord(&self, id: &usize) -> Option<phi_lattice::Z5Coord> {
-        self.vertices.get(*id).copied()
+        self.vertices.get(*id).copied().flatten()
     }
 
     /// Compute the graph Laplacian eigenvalue bounds.
@@ -498,30 +478,45 @@ impl PenroseFabric {
     ///
     /// Returns (lambda_min, lambda_max_bound).
     pub fn laplacian_spectrum_bounds(&self) -> (f64, f64) {
-        let d_max = self.adjacency.iter().map(|v| v.len()).max().unwrap_or(0);
-        (0.0, 2.0 * d_max as f64)
+        (0.0, 2.0 * max_degree(&self.heat_edges()) as f64)
+    }
+
+    /// For each cell, the cells it exchanges heat with.
+    fn heat_edges(&self) -> Vec<BTreeSet<usize>> {
+        let live = |i: usize| matches!(self.values.get(i), Some(Some(v)) if v.is_finite());
+        let mut edges = vec![BTreeSet::new(); self.values.len()];
+        for (&a, to) in &self.links.0 {
+            for &b in to {
+                if a != b && live(a) && live(b) {
+                    edges[a].insert(b);
+                    edges[b].insert(a);
+                }
+            }
+        }
+        edges
     }
 
     /// One explicit Euler step of the heat equation.
-    ///
-    /// f_new[i] = f[i] + dt · Σ_{j∈N(i)} (f[j] − f[i])
-    ///
-    /// This is the Quilt TICK on the Penrose substrate.
     fn laplacian_step(&mut self) {
-        let old: Vec<f64> = self.values.iter().map(|v| v.unwrap_or(0.0)).collect();
-        let mut new = old.clone();
-        for (i, neigh) in self.adjacency.iter().enumerate() {
+        let edges = self.heat_edges();
+        let dt = 1.0 / (max_degree(&edges) + 1) as f64;
+        let old = self.values.clone();
+        for (i, neigh) in edges.iter().enumerate() {
+            let Some(v) = old[i] else { continue };
             if neigh.is_empty() {
                 continue;
             }
-            let sum: f64 = neigh.iter().map(|&j| old[j]).sum();
-            let deg = neigh.len() as f64;
-            new[i] = old[i] + self.dt * (sum - deg * old[i]);
-        }
-        for (i, v) in self.values.iter_mut().enumerate() {
-            *v = Some(new[i]);
+            let mut next = v * (1.0 - neigh.len() as f64 * dt);
+            for v in neigh.iter().filter_map(|&j| old[j]) {
+                next += v * dt;
+            }
+            self.values[i] = Some(next.clamp(-f64::MAX, f64::MAX));
         }
     }
+}
+
+fn max_degree(edges: &[BTreeSet<usize>]) -> usize {
+    edges.iter().map(BTreeSet::len).max().unwrap_or(0)
 }
 
 impl Default for PenroseFabric {
@@ -568,20 +563,14 @@ impl CoreFabric for PenroseFabric {
         // BIND on the Penrose substrate creates a new vertex.
         // Since the tiling is generated as a unit, we append to the
         // vertex list. The new vertex has no edges until LINK is called.
-        self.vertices.push(phi_lattice::Z5Coord::new([0; 5]));
+        self.vertices.push(None);
         self.values.push(Some(value));
-        self.adjacency.push(Vec::new());
         self.vertices.len() - 1
     }
 
     fn link(&mut self, a: &usize, b: &usize) {
-        if *a < self.adjacency.len() && *b < self.adjacency.len() {
-            if !self.adjacency[*a].contains(b) {
-                self.adjacency[*a].push(*b);
-            }
-            if !self.adjacency[*b].contains(a) {
-                self.adjacency[*b].push(*a);
-            }
+        if *a < self.values.len() && *b < self.values.len() {
+            self.links.add(*a, *b);
         }
     }
 
@@ -607,17 +596,11 @@ impl CoreFabric for PenroseFabric {
     }
 
     fn neighbors(&self, id: &usize) -> Vec<usize> {
-        self.adjacency.get(*id).cloned().unwrap_or_default()
+        self.links.from(*id)
     }
 
     fn unlink_all(&mut self, id: &usize) {
-        if *id >= self.adjacency.len() {
-            return;
-        }
-        self.adjacency[*id].clear();
-        for targets in self.adjacency.iter_mut() {
-            targets.retain(|t| t != id);
-        }
+        self.links.remove(*id);
     }
 
     fn cell_count(&self) -> usize {
@@ -875,5 +858,136 @@ mod tests {
     fn cross_substrate_penrose() {
         let mut fab = PenroseFabric::new(2);
         cross_substrate_program(&mut fab, || 0.0_f64, true);
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use std::collections::{BTreeSet, HashSet};
+
+    /// The trait's own words, checked against a plain list of edges.
+    fn follows_the_contract<F>(
+        f: &mut F,
+        value: impl Fn() -> <F::Cell as CoreCell>::Value,
+        is_gone: impl Fn(Option<&<F::Cell as CoreCell>::Value>) -> bool,
+    ) where
+        F: CoreFabric,
+        F::Id: Ord + std::hash::Hash + Clone + std::fmt::Debug,
+    {
+        let ids: Vec<F::Id> = (0..5).map(|_| f.bind_with(value())).collect();
+        let base: Vec<BTreeSet<F::Id>> = ids
+            .iter()
+            .map(|i| f.neighbors(i).into_iter().collect())
+            .collect();
+        assert!(base.iter().all(BTreeSet::is_empty));
+        let mut edges = BTreeSet::new();
+        let mut gone = HashSet::new();
+        let mut seed = 13u64;
+        for _ in 0..2000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let (op, a, b) = ((seed >> 33) % 20, (seed >> 45) % 5, (seed >> 55) % 5);
+            let (a, b) = (ids[a as usize].clone(), ids[b as usize].clone());
+            match op {
+                0 => {
+                    f.unlink_all(&a);
+                    edges.retain(|(x, y)| x != &a && y != &a);
+                }
+                1 => {
+                    f.forget(&a);
+                    gone.insert(a.clone());
+                }
+                2 => f.tick(),
+                _ => {
+                    f.link(&a, &b);
+                    edges.insert((a.clone(), b.clone()));
+                }
+            }
+            for i in &ids {
+                let mut got = f.neighbors(i);
+                got.sort();
+                let want: Vec<F::Id> = edges
+                    .iter()
+                    .filter(|(x, _)| x == i)
+                    .map(|(_, y)| y.clone())
+                    .collect();
+                assert_eq!(got, want);
+                assert_eq!(is_gone(f.view(i)), gone.contains(i), "{i:?}");
+            }
+        }
+        assert_eq!(f.cell_count(), 5);
+    }
+
+    #[test]
+    fn vibe_follows_the_contract() {
+        follows_the_contract(&mut VibeFabric::new(), || [1; 16], |v| v.is_none());
+    }
+
+    #[test]
+    fn edge_graph_follows_the_contract() {
+        use quilt_edge_arch::CellState::{Dead, Sleeping};
+        follows_the_contract(
+            &mut EdgeGraphFabric::new(),
+            || Sleeping,
+            |v| v == Some(&Dead),
+        );
+    }
+
+    #[test]
+    fn penrose_follows_the_contract() {
+        // Radius 0 keeps the starting patch small; new cells start unlinked.
+        follows_the_contract(&mut PenroseFabric::new(0), || 1.0, |v| v.is_none());
+    }
+
+    #[test]
+    fn vibe_view_shows_what_the_substrate_holds_after_a_tick() {
+        let mut f = VibeFabric::new();
+        let id = f.bind_with([100; 16]);
+        f.tick();
+        assert_eq!(f.view(&id), f.inner().view(id).as_ref());
+    }
+
+    #[test]
+    fn diffusion_stays_bounded_around_a_new_hub() {
+        let mut f = PenroseFabric::new(3);
+        let hub = f.bind_with(100.0);
+        for v in 0..60 {
+            f.link(&hub, &v);
+        }
+        for _ in 0..30 {
+            f.tick();
+        }
+        for id in 0..f.vertex_count() {
+            let v = *f.view(&id).unwrap();
+            assert!((-1e-9..=100.0 + 1e-9).contains(&v), "{v}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    use quilt_edge_arch::CellState;
+
+    #[test]
+    fn full_edge_graph_is_reported() {
+        let mut f = EdgeGraphFabric::new();
+        for _ in 0..1024 {
+            assert!(f.try_bind(CellState::Alive).is_some());
+        }
+        assert_eq!(f.try_bind(CellState::Alive), None);
+        let id = f.bind_with(CellState::Alive);
+        assert_eq!(f.view(&id), None);
+    }
+
+    #[test]
+    fn bound_cells_have_no_tiling_position_and_huge_values_stay_finite() {
+        let mut f = PenroseFabric::new(0);
+        let a = f.bind_with(f64::MAX);
+        let b = f.bind_with(f64::MAX);
+        assert_eq!(f.position(&a), None);
+        f.link(&a, &b);
+        f.tick();
+        assert!(f.view(&a).unwrap().is_finite());
     }
 }

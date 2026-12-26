@@ -1,6 +1,6 @@
 [package]
 name = "quilt-adapters"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "Substrate adapters proving the Quilt polyformalism — real crates implementing quilt-core traits"
 license = "MIT"

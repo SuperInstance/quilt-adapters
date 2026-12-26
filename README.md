@@ -2,18 +2,19 @@
 
 Substrate adapters proving the Quilt polyformalism: real crates implementing [`quilt-core`] traits.
 
-Each adapter is an honest mapping — it documents what the substrate **can** do natively and what requires a shim. Where a substrate genuinely lacks an operation (e.g. no FORGET in quilt-rust-vibe), the adapter says so in its type-level docs rather than silently no-op-ing.
+Each adapter follows the `Fabric` contract: links are directed, `view` shows the current value, and a forgotten cell stays forgotten. Where a substrate lacks something, the adapter keeps it itself and says so in its docs.
 
 ## Adapters
 
 | Adapter | Crate | Value type | Notes |
 |---------|-------|-----------|-------|
-| `VibeFabric` | quilt-rust-vibe | `[i16; 16]` (Q1.15 dials) | No FORGET — dials are always live. `forget()` is a no-op by design. |
-| `EdgeGraphFabric` | quilt-edge-arch | `()` (state only) | Topology-only substrate. BIND stores nothing; VIEW returns `None` for cells with no advanced tick state. |
+| `VibeFabric` | quilt-rust-vibe | `[i16; 16]` (Q1.15 dials) | The substrate's links are undirected; direction and FORGET are kept by the adapter. |
+| `EdgeGraphFabric` | quilt-edge-arch | `CellState` | Links are kept by the adapter. A forgotten cell reads `Dead`. At most 1024 cells. |
+| `PenroseFabric` | phi-lattice | `f64` | A Penrose tiling patch. `tick` diffuses values along the links. |
 
 ## The point
 
-An adapter that compiles is a proof that the substrate satisfies the trait contract. An adapter that **cannot** implement a method honestly is a finding — it tells us the polyformalism spec needs a sub-trait (e.g. `Forgetful` vs `Persistent` substrates).
+An adapter that compiles only shows that the types fit. The tests check what the methods do, and the gaps they found in each substrate are the finding: the polyformalism spec may want sub-traits (e.g. `Forgetful` vs `Persistent` substrates).
 
 ## License
 
