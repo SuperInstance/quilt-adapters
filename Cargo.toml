@@ -15,4 +15,4 @@ categories = ["data-structures", "rust-patterns"]
 quilt-core = "0.1"
 quilt-rust-vibe = "0.1"
 quilt-edge-arch = "0.1"
-phi-lattice = "0.5.2"
+phi-lattice = "0.6"
